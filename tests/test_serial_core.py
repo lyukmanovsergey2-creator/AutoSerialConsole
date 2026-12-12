@@ -10,9 +10,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from serial_core import (  # noqa: E402
     AUTO,
     AnsiFilter,
+    ProbeWindow,
     TerminalModel,
+    apply_ctrl,
     build_baud_order,
+    chip_name,
+    confirm_holds,
     detect_vendor,
+    eol_bytes,
+    format_device_label,
+    frame_label,
+    is_confident_match,
     is_probably_serial,
     score_readability,
 )
@@ -219,6 +227,60 @@ class TerminalModelTests(unittest.TestCase):
         m.feed("abc\n")
         m.clear()
         self.assertEqual(m.text, "")
+
+
+class MatchAndProbeTests(unittest.TestCase):
+    def test_seven_printable_bytes_are_not_confident(self):
+        # Прежний ранний выход: 7 ASCII давали score 0.875 и стоп на неверной скорости.
+        self.assertFalse(is_confident_match(b"ABCDEFG"))
+
+    def test_long_text_is_confident(self):
+        self.assertTrue(is_confident_match(b"Username: admin\r\n"))
+
+    def test_login_prompt_is_confident(self):
+        self.assertTrue(is_confident_match(b"login:"))
+
+    def test_empty_second_read_keeps_only_confident_banner(self):
+        sample = b"Cisco IOS Software, Version 15.2"
+        score = score_readability(sample)
+        self.assertTrue(confirm_holds(score, sample, b""))
+        weak = b"ABCD1234"
+        self.assertFalse(is_confident_match(weak))
+        self.assertFalse(confirm_holds(1.0, weak, b""))
+
+    def test_garbage_second_read_rejects(self):
+        sample = b"Username: admin login prompt ok"
+        garbage = b"\x00\x01\x02\x03\x04\x05\x06\x07\x00\x01"
+        self.assertFalse(confirm_holds(0.95, sample, garbage))
+
+    def test_probe_window_idle_is_known_before_blocking_read(self):
+        window = ProbeWindow(total=2.0, idle=1.2)
+        window.start(0.0)
+        self.assertTrue(window.tick(1.19))
+        self.assertFalse(window.tick(1.2))
+        self.assertAlmostEqual(window.remaining(1.0), 0.2)
+
+    def test_probe_window_data_does_not_pass_deadline(self):
+        window = ProbeWindow(total=2.0, idle=1.2)
+        window.start(0.0)
+        window.on_data(1.0)
+        self.assertTrue(window.tick(1.99))
+        self.assertFalse(window.tick(2.0))
+
+    def test_chip_and_label(self):
+        self.assertEqual(chip_name(0x1A86, 0x7523), "CH340")
+        self.assertEqual(chip_name(0x0403, 0x9999), "FTDI")
+        self.assertEqual(chip_name("x", 1), "USB-COM")
+        label = format_device_label(0x1A86, 0x7523, "/dev/bus/usb/001/002")
+        self.assertIn("VID:1a86", label)
+        self.assertIn("CH340", label)
+
+    def test_eol_and_ctrl(self):
+        self.assertEqual(eol_bytes("CRLF"), b"\r\n")
+        self.assertEqual(eol_bytes("nope"), b"\r")
+        self.assertEqual(apply_ctrl("c"), b"\x03")
+        self.assertEqual(apply_ctrl("C"), b"\x03")
+        self.assertEqual(frame_label(9600, 7, "E", 1), "9600 7E1")
 
 
 if __name__ == "__main__":

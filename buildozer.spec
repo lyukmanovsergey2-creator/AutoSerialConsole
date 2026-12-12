@@ -8,7 +8,9 @@ source.include_exts = py,png,jpg,kv,atlas
 # Тесты не нужны внутри APK.
 source.exclude_dirs = tests
 
-version = 1.0
+version = 1.1
+# versionCode. 1.0 уже ставился на телефон — без увеличения APK не обновится.
+android.numeric_version = 2
 
 # Kivy + USB-OTG serial (CH34x/CP210x/FTDI/PL2303) + pyjnius для Android API.
 # Версии usb4a/usbserial4a зафиксированы для воспроизводимых сборок.

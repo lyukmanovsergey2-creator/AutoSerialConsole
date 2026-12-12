@@ -12,8 +12,30 @@ import re
 
 AUTO = "Авто"
 BAUD_DETECT_ORDER = [9600, 115200, 38400, 57600, 19200, 2400, 4800, 1200, 230400]
+APP_VERSION = "1.1"
 GOOD_THRESHOLD = 0.85
 MIN_ACCEPT = 0.60
+# Ранний выход: короткая «удачная» пачка печатных байт на неверной скорости
+# больше не останавливает подбор.
+EARLY_EXIT_SCORE = 0.92
+EARLY_EXIT_MIN_BYTES = 16
+PROMPT_SCORE = 0.50
+PROMPT_MIN_BYTES = 4
+
+# Окно пробы. total — жёсткий потолок, idle — тишина с начала пробы
+# или после последнего принятого байта. Проверяется ДО блокирующего чтения.
+PROBE_TOTAL = 2.0
+PROBE_IDLE = 1.2
+
+EOL_CHOICES = ("CR", "LF", "CRLF")
+EOL_BYTES = {"CR": b"\r", "LF": b"\n", "CRLF": b"\r\n"}
+
+# Только если 8N1 не дотянул до MIN_ACCEPT. Не полная матрица.
+FALLBACK_FRAMES = (
+    (9600, 7, "E", 1),
+    (9600, 8, "E", 1),
+    (115200, 8, "E", 1),
+)
 
 _PRINTABLE = set(range(0x20, 0x7F)) | {0x09, 0x0A, 0x0D, 0x08, 0x1B}
 
@@ -107,6 +129,156 @@ def is_probably_serial(usb_device):
         return False
     except Exception:
         return True
+
+
+_CHIP_EXACT = {
+    (0x1A86, 0x7523): "CH340",
+    (0x1A86, 0x7522): "CH340",
+    (0x1A86, 0x5523): "CH341",
+    (0x1A86, 0x55D4): "CH9102",
+    (0x10C4, 0xEA60): "CP2102",
+    (0x10C4, 0xEA70): "CP2105",
+    (0x10C4, 0xEA71): "CP2108",
+    (0x067B, 0x2303): "PL2303",
+    (0x0403, 0x6001): "FT232",
+    (0x0403, 0x6015): "FT231X",
+}
+_CHIP_VENDOR = {
+    0x1A86: "CH34x",
+    0x10C4: "CP210x",
+    0x0403: "FTDI",
+    0x067B: "PL2303",
+}
+
+_PROMPT_RE = re.compile(
+    r"(?:login|user\s*name|username|password)\s*:|"
+    r"routeros|"
+    r"(?:^|[\r\n])[^\r\n]{0,48}[>#]\s*$",
+    re.IGNORECASE,
+)
+
+
+def chip_name(vid, pid):
+    """Короткое имя моста USB-COM по VID/PID. Неизвестное — «USB-COM»."""
+    try:
+        vid = int(vid)
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return "USB-COM"
+    if (vid, pid) in _CHIP_EXACT:
+        return _CHIP_EXACT[(vid, pid)]
+    return _CHIP_VENDOR.get(vid, "USB-COM")
+
+
+def format_device_label(vid, pid, device_name):
+    """Подпись адаптера: чип и VID/PID, путь ядра — вторично."""
+    try:
+        vid_i = int(vid)
+        pid_i = int(pid)
+    except (TypeError, ValueError):
+        return "USB-COM · %s" % device_name
+    return "%s · VID:%04x PID:%04x · %s" % (
+        chip_name(vid_i, pid_i), vid_i, pid_i, device_name)
+
+
+def eol_bytes(name):
+    """Байты окончания строки. Неизвестное имя — CR (консоли Cisco/Huawei)."""
+    return EOL_BYTES.get(name, b"\r")
+
+
+def frame_label(baud, bytesize=8, parity="N", stopbits=1):
+    return "%d %d%s%d" % (int(baud), int(bytesize), parity, int(stopbits))
+
+
+def apply_ctrl(text):
+    """Буквы строки как Ctrl-коды: c -> ^C. Остальное — как UTF-8."""
+    out = bytearray()
+    for ch in text or "":
+        low = ch.lower()
+        if "a" <= low <= "z":
+            out.append(ord(low) - 96)
+        elif ch == " ":
+            out.append(0)
+        else:
+            out.extend(ch.encode("utf-8", "replace"))
+    return bytes(out)
+
+
+def console_text(data):
+    if not data:
+        return ""
+    return bytes(data).decode("utf-8", "replace")
+
+
+def has_console_prompt(data):
+    if not data:
+        return False
+    return _PROMPT_RE.search(console_text(data)) is not None
+
+
+def is_confident_match(data):
+    """Достаточно ли выборки, чтобы остановить подбор и открыть терминал.
+
+    Семь случайных печатных байт (типичный шум неверной скорости) — нет.
+    Либо длинный читаемый фрагмент, либо узнаваемый приглашение.
+    """
+    if not data:
+        return False
+    score = score_readability(data)
+    if (has_console_prompt(data) and score >= PROMPT_SCORE
+            and len(data) >= PROMPT_MIN_BYTES):
+        return True
+    if len(data) >= EARLY_EXIT_MIN_BYTES and score >= EARLY_EXIT_SCORE:
+        return True
+    return False
+
+
+def confirm_holds(first_score, first_data, second_data):
+    """Повторная проба не должна опровергать первую.
+
+    Пустой второй ответ — норма для баннера, который печатается один раз,
+    но только если первая выборка сама по себе уверенная. Мусор на повторе
+    (низкая читаемость при заметной длине) скорость бракует.
+    """
+    if not second_data:
+        return is_confident_match(first_data)
+    second = score_readability(second_data)
+    if has_console_prompt(second_data) and second >= PROMPT_SCORE:
+        return True
+    if len(second_data) >= 8 and second < 0.40:
+        return False
+    if is_confident_match(second_data):
+        return True
+    return second >= MIN_ACCEPT and first_score >= MIN_ACCEPT
+
+
+class ProbeWindow(object):
+    """Срок пробы, который считается до блокирующего USB-чтения.
+
+    Иначе in_waiting на 250 мс съедает короткий idle-бюджет и медленный
+    баннер приходит уже после выхода из цикла.
+    """
+
+    def __init__(self, total=PROBE_TOTAL, idle=PROBE_IDLE):
+        self.total = float(total)
+        self.idle = float(idle)
+        self.deadline = 0.0
+        self.idle_until = 0.0
+
+    def start(self, now):
+        now = float(now)
+        self.deadline = now + self.total
+        self.idle_until = now + self.idle
+
+    def remaining(self, now):
+        return min(self.deadline, self.idle_until) - float(now)
+
+    def tick(self, now):
+        return self.remaining(now) > 0
+
+    def on_data(self, now):
+        now = float(now)
+        self.idle_until = min(self.deadline, now + self.idle)
 
 
 # ============================================================================

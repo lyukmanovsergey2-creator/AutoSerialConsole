@@ -8,6 +8,8 @@ Kivy здесь заменён минимальными заглушками: т
 
 import os
 import sys
+import threading
+import time
 import types
 import unittest
 
@@ -265,6 +267,8 @@ class AppSmokeTests(unittest.TestCase):
         self.assertTrue(port.is_open)
         self.assertEqual(port.USB_READ_TIMEOUT_MILLIS, main.READ_TIMEOUT_MS)
         self.assertEqual(port.write_timeout, main.TX_WRITE_TIMEOUT)
+        self.assertFalse(port.dtr)
+        self.assertFalse(port.rts)
 
     def test_open_port_rejects_closed_port(self):
         port = _FakePort(opens=False)
@@ -302,6 +306,42 @@ class AppSmokeTests(unittest.TestCase):
         self.assertIsNone(self.app.port)
         self.assertTrue(self.app.btn_disc.disabled)
         self.assertFalse(self.app.btn_start.disabled)
+
+    def test_scroll_stays_if_user_scrolled_up(self):
+        self.app.scroll.scroll_y = 0.8
+        self.app._append("hello\n")
+        self.assertEqual(self.app.scroll.scroll_y, 0.8)
+        self.app.scroll.scroll_y = 0
+        self.app._append("more\n")
+        self.assertEqual(self.app.scroll.scroll_y, 0)
+
+    def test_send_raw_reports_full_queue(self):
+        self.app.port = object()
+        for _ in range(main.TX_QUEUE_MAX + 1):
+            self.app._tx_queue.put(b"x")
+        self.app.send_raw(b"y")
+        self.assertIn("переполн", self.app.lbl_status.text.lower())
+
+    def test_disconnect_joins_io_thread_before_close(self):
+        port = _FakePort(opens=True)
+        port.is_open = True
+        released = threading.Event()
+
+        def worker():
+            while not self.app._io_stop.is_set():
+                time.sleep(0.01)
+            released.set()
+
+        thread = threading.Thread(target=worker)
+        self.app.port = port
+        self.app._io_thread = thread
+        self.app._mode = "session"
+        thread.start()
+        self.app.disconnect(silent=True)
+        self.assertTrue(released.is_set())
+        self.assertTrue(port.closed)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.app._mode, "setup")
 
 
 if __name__ == "__main__":
